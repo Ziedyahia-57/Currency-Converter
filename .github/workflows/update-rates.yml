@@ -2,7 +2,7 @@ name: Update Currency Rates
 
 on:
   schedule:
-    - cron: '0 0 * * *'  # Daily at 00:00 UTC
+    - cron: '0 0 * * *'
   workflow_dispatch:
 
 permissions:
@@ -11,6 +11,7 @@ permissions:
 jobs:
   update-rates:
     runs-on: ubuntu-latest
+
     steps:
       - uses: actions/checkout@v4
         with:
@@ -20,51 +21,68 @@ jobs:
       - name: Install dependencies
         run: sudo apt-get install -y jq curl
 
-      - name: Fetch exchange rates
+      - name: Fetch exchange rates (with retries)
         id: fetch
         env:
           API_KEY: ${{ secrets.EXCHANGERATE_API_KEY }}
+        shell: bash
         run: |
-          # Fetch with error handling
-          if ! curl -sSf --retry 3 --max-time 10 \
-            "https://api.exchangerate.host/live?access_key=$API_KEY" > response.json; then
-            echo "::error::Failed to fetch from API"
-            exit 1
-          fi
+          MAX_ATTEMPTS=3
+          RETRY_DELAY=300
 
-          # Process response - clean rates and add USD:1 properly
-          if ! jq -e '
-            if .success == true then {
-              disclaimer: "Data sourced from exchangerate.host",
-              timestamp: (.timestamp|todate),
-              rates: (
-                .quotes | with_entries(
-                  if .key == "USDUSD" then empty
-                  elif (.key | startswith("USD")) then .key |= sub("^USD"; "")
-                  else empty
-                  end
-                ) | .USD = 1
-              )
-            } else error("API error: \(.error.type)") end
-          ' response.json > data.json; then
-            echo "::error::Invalid API response structure"
-            cat response.json
-            exit 1
-          fi
+          for attempt in $(seq 1 $MAX_ATTEMPTS); do
+            echo "Attempt $attempt of $MAX_ATTEMPTS..."
 
-          # Validate the output
-          if ! jq -e '.rates.USD == 1 and (.rates | length) > 1' data.json >/dev/null; then
-            echo "::error::Invalid rates data format"
-            cat data.json
-            exit 1
-          fi
+            if curl -sSf --max-time 20 \
+              "https://api.exchangerate.host/live?access_key=$API_KEY" \
+              -o response.json; then
+
+              if jq -e '
+                if .success == true then {
+                  disclaimer: "Data sourced from exchangerate.host",
+                  timestamp: (.timestamp | todate),
+                  rates: (
+                    .quotes | with_entries(
+                      if .key == "USDUSD" then empty
+                      elif (.key | startswith("USD")) then
+                        .key |= sub("^USD"; "")
+                      else empty
+                      end
+                    ) | .USD = 1
+                  )
+                } else error("API error: \(.error.type)") end
+              ' response.json > data.json.tmp && \
+              jq -e '.rates.USD == 1 and (.rates | length) > 1' \
+                data.json.tmp > /dev/null; then
+
+                mv data.json.tmp data.json
+                echo "Exchange rates updated successfully!"
+                exit 0
+              fi
+
+              echo "Invalid API response or rates data."
+              cat response.json
+            else
+              echo "Failed to fetch exchange rates."
+            fi
+
+            rm -f data.json.tmp
+
+            if [ "$attempt" -lt "$MAX_ATTEMPTS" ]; then
+              echo "Retrying in 5 minutes..."
+              sleep "$RETRY_DELAY"
+            fi
+          done
+
+          echo "::error::All $MAX_ATTEMPTS attempts failed."
+          exit 1
 
       - name: Commit changes
         run: |
           git config --global user.name "GitHub Actions"
           git config --global user.email "actions@github.com"
           git add data.json
-          
+
           if [ -n "$(git status --porcelain)" ]; then
             git commit -m "Update rates: $(date -u +'%Y-%m-%dT%H:%M:%SZ')"
             git push
